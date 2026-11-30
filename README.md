@@ -115,9 +115,10 @@ opencode plugin add ~/.config/opencode/plugins/the-cat-concerto
 The installed `concerto-worker` agent hard-denies the actions that
 change real state: push, reset --hard, terraform apply/destroy,
 kubectl apply/create/delete/scale, helm upgrade, docker stack deploy,
-gh repo create, gh pr merge, DB migrations — plus the question and
-subagent tools. No instruction unlocks those: the worker writes the
-change and reports the exact command for you to run.
+gh repo create, gh pr merge, DB migrations — plus the question tool and
+subagents other than the `cavecrew-*` presets. No instruction
+unlocks those: the worker writes the change and reports the exact
+command for you to run.
 
 A local commit is the exception you can authorize: when you explicitly
 ask the orchestrator to commit — for you, or for a delegated repo — it

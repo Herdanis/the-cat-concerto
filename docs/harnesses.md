@@ -29,9 +29,9 @@ refuses a duplicate for the same directory, so follow-up work goes
 through `concerto_send`. The full-screen
 TUI (`opencode`) has `--auto`. Auto-accept is safe because the
 installed `concerto-worker` agent carries its own deny floor (push,
-apply, deploy, migrate, repo create, plus the question/subagent
-tools), which is applied after allow/ask, so auto-accept cannot reach
-those actions. `tabs.mode: auto` hides OpenCode's own tabs inside
+apply, deploy, migrate, repo create, question, subagents other than the
+`cavecrew-*` presets), which is applied after allow/ask, so
+auto-accept cannot reach those actions. `tabs.mode: auto` hides OpenCode's own tabs inside
 herdr by design. V1 keeps `--auto` on the main TUI.
 
 claude workers need an allowlisted Bash tool or they stall on every

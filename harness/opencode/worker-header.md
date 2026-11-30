@@ -7,6 +7,7 @@ description: >
 permissions:
   - { action: "question", resource: "*", effect: "deny" }
   - { action: "subagent", resource: "*", effect: "deny" }
+  - { action: "subagent", resource: "cavecrew-*", effect: "allow" }
   - { action: "concerto", resource: "*", effect: "deny" }
   - { action: "concerto", resource: "report", effect: "allow" }
 ---

@@ -228,14 +228,18 @@ check "T31 plugin re-run is a no-op" grep -q 'plugin already installed' <<<"$OUT
 # T32: worker agent carries concerto control-tool denies
 check "T32 worker denies concerto tools" grep -qF 'action: "concerto", resource: "*", effect: "deny"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
 check "T32 worker allows report" grep -qF 'action: "concerto", resource: "report", effect: "allow"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
+check "T32 worker denies all subagents" grep -qF 'action: "subagent", resource: "*", effect: "deny"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
+check "T32 worker allows cavecrew subagents" grep -qF 'action: "subagent", resource: "cavecrew-*", effect: "allow"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
 
 # T33: worker agent carries headless section
 check "T33 worker has completion-report rule" grep -q 'ONE concise report' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
+check "T33 worker has delegation rule" grep -q 'Delegate only when the task spec explicitly allows it' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
 
 # T34: orchestrator prompt has plugin flow + legacy fallback
 check "T34 orchestrator has headless workers section" grep -q 'Headless Workers' "$TMP/h1/.config/opencode/agents/orchestrator.md"
 check "T34 orchestrator detects concerto_spawn" grep -q 'concerto_spawn' "$TMP/h1/.config/opencode/agents/orchestrator.md"
 check "T34 herdr fallback intact" grep -q 'Delegation Flow (herdr)' "$TMP/h1/.config/opencode/agents/orchestrator.md"
+check "T34 orchestrator states subagent permission" grep -q 'subagents other than the `cavecrew-\*` presets' "$TMP/h1/.config/opencode/agents/orchestrator.md"
 
 echo
 echo "passed=$PASS failed=$FAIL"

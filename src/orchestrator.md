@@ -181,10 +181,10 @@ ask-prompts. Workers inherit the shell floors from your global opencode
 config (`opencode.jsonc` permissions), which hard-deny irreversible
 commands: reset --hard, terraform apply/destroy, kubectl
 apply/create/delete/scale, helm upgrade, docker stack deploy, gh repo
-create, gh pr merge, and DB migrations — plus the question and subagent
-tools. No authorization passed down through a task spec can unlock
-those: the worker writes the change and reports the exact command for
-the human to run. A user instruction may still authorize a local commit,
+create, gh pr merge, and DB migrations — plus the question tool and
+subagents other than the `cavecrew-*` presets. No authorization
+passed down through a task spec can unlock those: the worker writes the
+change and reports the exact command for the human to run. A user instruction may still authorize a local commit,
 which the task spec must name explicitly (conventional message; the
 worker reports the hash). A user-authorized NON-FORCE push may also be
 passed down in the task spec; force push is never allowed — the global
@@ -350,6 +350,8 @@ dialogs — surface them to the user.
 
 Task spec must be self-contained: the worker has no conversation
 context. Include target files, acceptance criteria, and test command.
+When the user allows subagent use, say so in the spec; a worker keeps
+working alone unless the spec permits delegation.
 
 Iterate with follow-up prompts until the worker reports done. Then
 review the worker's diff yourself (git diff in the target directory)
@@ -469,6 +471,9 @@ pane.
   missing, state your assumption and continue — do not stall.
 - The question tool is denied to you: never stop to ask the user.
   State the assumption in your report and keep working.
+- If the spec allows subagent use and the harness has a subagent tool,
+  delegate read-only research only, and wait for each child's report
+  before reporting.
 - Work only inside the target directory you were given.
 - Run the spec's test command (or the repo's standard check) before
   reporting done.
