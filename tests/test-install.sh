@@ -6,6 +6,7 @@ set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
+LEGACY=$(printf 'h%s' 'erdr')   # removed transport name, kept out of this file's text
 PASS=0; FAIL=0
 
 ok()   { PASS=$((PASS+1)); echo "ok   - $1"; }
@@ -19,19 +20,18 @@ check_false() {
   if "$@" >/dev/null 2>&1; then fail "$desc"; else ok "$desc"; fi
 }
 
-# T1: opencode fresh install with vendored skill
-"$REPO/install.sh" --harness opencode --prefix "$TMP/h1" --herdr-skill vendor >/dev/null 2>&1
+# T1: opencode fresh install
+"$REPO/install.sh" --harness opencode --prefix "$TMP/h1" >/dev/null 2>&1
 check "T1 opencode orchestrator agent" test -f "$TMP/h1/.config/opencode/agents/orchestrator.md"
 check "T1 opencode worker agent" test -f "$TMP/h1/.config/opencode/agents/concerto-worker.md"
-check "T1 vendored herdr skill" test -f "$TMP/h1/.config/opencode/skills/herdr/SKILL.md"
 check "T1 orchestrator frontmatter" grep -q '^mode: primary' "$TMP/h1/.config/opencode/agents/orchestrator.md"
 check "T1 frontmatter starts at line 1" test "$(head -n1 "$TMP/h1/.config/opencode/agents/orchestrator.md")" = "---"
 check "T1 version marker" grep -q '^<!-- the-cat-concerto v' "$TMP/h1/.config/opencode/agents/orchestrator.md"
-check "T1 manual skill not installed" test ! -f "$TMP/h1/.config/opencode/skills/herdr/SKILL.md.nonexistent"
+check "T1 no skills dir installed" test ! -d "$TMP/h1/.config/opencode/skills"
 
 # T2: idempotent re-run is a no-op
 S1=$(cksum "$TMP/h1/.config/opencode/agents/orchestrator.md" | cut -d' ' -f1)
-OUT=$("$REPO/install.sh" --harness opencode --prefix "$TMP/h1" --herdr-skill vendor 2>&1)
+OUT=$("$REPO/install.sh" --harness opencode --prefix "$TMP/h1" 2>&1)
 S2=$(cksum "$TMP/h1/.config/opencode/agents/orchestrator.md" | cut -d' ' -f1)
 check "T2 re-run reports already installed" grep -q 'already installed' <<<"$OUT"
 check "T2 file unchanged" test "$S1" = "$S2"
@@ -70,9 +70,12 @@ check "T6 block appended" grep -qF '# BEGIN the-cat-concerto' "$TMP/h6/.codex/AG
 check "T7 single block after re-run" test "$(grep -cF '# BEGIN the-cat-concerto' "$TMP/h6/.codex/AGENTS.md")" -eq 1
 check "T7 user content still preserved" grep -q 'my codex config' "$TMP/h6/.codex/AGENTS.md"
 
-# T8: vendor mode inlines skill into block
-"$REPO/install.sh" --harness gemini --prefix "$TMP/h8" --herdr-skill vendor >/dev/null 2>&1
-check "T8 vendored skill inlined" grep -q '^name: herdr' "$TMP/h8/.gemini/GEMINI.md"
+# T8: block has one Worker Contract and the precedence line first
+check "T8 exactly one Worker Contract heading" test "$(grep -c '^# Worker Contract$' "$TMP/h6/.codex/AGENTS.md")" -eq 1
+check "T8 child rules point at installed contract" grep -q 'prepend the same contract' "$TMP/h6/.codex/AGENTS.md"
+check_false "T8 no source-path pointer" grep -q 'src/worker.md' "$TMP/h6/.codex/AGENTS.md"
+check "T8 precedence line present" grep -q 'If you received a delegated task spec, you are the worker' "$TMP/h6/.codex/AGENTS.md"
+check "T8 precedence before Role" test "$(grep -n 'delegated task spec, you are the worker' "$TMP/h6/.codex/AGENTS.md" | cut -d: -f1)" -lt "$(grep -n '^# Role$' "$TMP/h6/.codex/AGENTS.md" | cut -d: -f1)"
 
 # T9: version bump replaces block content, keeps user content
 "$CP/install.sh" --harness codex --prefix "$TMP/h6" >/dev/null 2>&1
@@ -80,8 +83,9 @@ check "T9 block upgraded" grep -q 'the-cat-concerto v9.9.9' "$TMP/h6/.codex/AGEN
 check "T9 user content survives upgrade" grep -q 'my codex config' "$TMP/h6/.codex/AGENTS.md"
 check "T9 still one block" test "$(grep -cF '# BEGIN the-cat-concerto' "$TMP/h6/.codex/AGENTS.md")" -eq 1
 
-# T10: version from git tag renders single-v marker (skipped without .git)
+# T10: version from git tag renders single-v marker (clean checkout)
 CP2="$TMP/repo-tagged"; cp -R "$REPO" "$CP2"
+git -C "$CP2" add -A && git -C "$CP2" -c user.email=t@example.com -c user.name=t commit -qm snapshot
 for _t in $(git -C "$CP2" tag); do git -C "$CP2" tag -d "$_t" >/dev/null; done
 if git -C "$CP2" tag v9.9.9 2>/dev/null; then
   "$CP2/install.sh" --harness opencode --prefix "$TMP/h10" >/dev/null 2>&1
@@ -89,20 +93,31 @@ if git -C "$CP2" tag v9.9.9 2>/dev/null; then
   check_false "T10 no double v marker" grep -q '^<!-- the-cat-concerto vv' "$TMP/h10/.config/opencode/agents/orchestrator.md"
 fi
 
+# T10b: dirty checkout ignores the exact tag and stamps VERSION
+CP3="$TMP/repo-dirty"; cp -R "$REPO" "$CP3"
+echo "dirty" >> "$CP3/README.md"
+"$CP3/install.sh" --harness opencode --prefix "$TMP/h10b" >/dev/null 2>&1
+check "T10b dirty checkout uses VERSION" test \
+  "$(sed -n 's/^<!-- the-cat-concerto v\(.*\) -->$/\1/p' "$TMP/h10b/.config/opencode/agents/orchestrator.md" | head -n1)" \
+  = "$(tr -d '[:space:]' < "$CP3/VERSION")"
+
 # T11: interactive multi-select via numbered fallback (piped stdin)
-OUT=$(printf '1,3\n3\n' | CONCERTO_NO_TUI=1 CONCERTO_STDIN=1 "$REPO/install.sh" --prefix "$TMP/h11" 2>&1)
+OUT=$(printf '1,3\n' | CONCERTO_NO_TUI=1 CONCERTO_STDIN=1 "$REPO/install.sh" --prefix "$TMP/h11" 2>&1)
 check "T11 opencode installed from interactive" test -f "$TMP/h11/.config/opencode/agents/orchestrator.md"
 check "T11 codex block installed" grep -qF '# BEGIN the-cat-concerto' "$TMP/h11/.codex/AGENTS.md"
 check "T11 claude not selected so not installed" test ! -f "$TMP/h11/.claude/CLAUDE.md"
-check "T11 skip prints herdr command" grep -q 'herdr skill not installed — run: herdr integration install opencode' <<<"$OUT"
+check "T11 only one prompt" test "$(grep -c 'Select harness' <<<"$OUT")" -eq 1
 
 # T12: invalid multi-select input re-prompted, then valid ("08" guards octal)
 OUT=$(printf '9\n08\n1\n3\n' | CONCERTO_NO_TUI=1 CONCERTO_STDIN=1 "$REPO/install.sh" --prefix "$TMP/h12" 2>&1)
 check "T12 invalid input re-prompted then accepted" test -f "$TMP/h12/.config/opencode/agents/orchestrator.md"
 
-# T13: vendor via interactive picker (option 2 when herdr hidden = vendor first)
-OUT=$(printf '4\n1\n' | CONCERTO_NO_TUI=1 CONCERTO_STDIN=1 PATH="/usr/bin:/bin" "$REPO/install.sh" --prefix "$TMP/h13" 2>&1)
-check "T13 vendor skill inlined into gemini block" grep -q '^name: herdr' "$TMP/h13/.gemini/GEMINI.md"
+# T13: the old skill flag is unknown now
+OUT=$("$REPO/install.sh" --harness codex --prefix "$TMP/h13" "--$LEGACY-skill" vendor 2>&1); RC=$?
+check_false "T13 old skill flag rejected non-zero" test "$RC" -eq 0
+check "T13 rejection prints usage" grep -q '^Usage: install.sh' <<<"$OUT"
+check "T13 nothing installed" test ! -f "$TMP/h13/.codex/AGENTS.md"
+check "T13 usage lists no skill flag" test -z "$(grep -i "$LEGACY-skill" <<<"$OUT" | grep -iv '^Usage')"
 
 # T14: no tty, no flags, fresh prefix → usage exit 2
 check_false "T14 no-tty no-flags exits 2" sh -c 'cd "'"$REPO"'" && ./install.sh --prefix "'"$TMP/h14"'" </dev/null >/dev/null 2>&1'
@@ -122,124 +137,111 @@ check_false "T16 piped script exits nonzero on bad URL" test "$RC" -eq 0
 check "T16 piped script reaches bootstrap error" grep -q 'download failed' <<<"$OUT"
 check "T16 no unbound BASH_SOURCE error" bash -c '! grep -q "BASH_SOURCE" <<< "$1"' _ "$OUT"
 
-# T17: vendored herdr skill carries a version marker
-check "T17 vendored skill marked" grep -q '^<!-- the-cat-concerto v' "$TMP/h1/.config/opencode/skills/herdr/SKILL.md"
-
-# T18: drifted vendored skill is updated in place on re-run
-echo "DRIFTMARK123" >> "$TMP/h1/.config/opencode/skills/herdr/SKILL.md"
-OUT=$("$REPO/install.sh" --harness opencode --prefix "$TMP/h1" --herdr-skill vendor 2>&1)
-check "T18 drifted skill updated" grep -q 'updated herdr skill' <<<"$OUT"
-check "T18 drift repaired" test -z "$(grep DRIFTMARK123 "$TMP/h1/.config/opencode/skills/herdr/SKILL.md")"
-
-# T19: version bump updates marked skill
-"$CP/install.sh" --harness opencode --prefix "$TMP/h1" --herdr-skill vendor >/dev/null 2>&1
-check "T19 skill upgraded marker" grep -q 'the-cat-concerto v9.9.9' "$TMP/h1/.config/opencode/skills/herdr/SKILL.md"
-
-# T20: herdr-managed (foreign) skill still refused, untouched
-mkdir -p "$TMP/h20/.config/opencode/skills/herdr"
-echo "herdr-managed skill" > "$TMP/h20/.config/opencode/skills/herdr/SKILL.md"
-OUT=$("$REPO/install.sh" --harness opencode --prefix "$TMP/h20" --herdr-skill vendor 2>&1)
-check "T20 foreign skill untouched" grep -q 'herdr-managed skill' "$TMP/h20/.config/opencode/skills/herdr/SKILL.md"
-check "T20 refusal message" grep -q 'keeping it' <<<"$OUT"
-
-# T21: legacy markerless identical skill adopted, not refused
-mkdir -p "$TMP/h21/.config/opencode/skills/herdr"
-cp "$REPO/vendor/herdr-skill/SKILL.md" "$TMP/h21/.config/opencode/skills/herdr/SKILL.md"
-OUT=$("$REPO/install.sh" --harness opencode --prefix "$TMP/h21" --herdr-skill vendor 2>&1)
-check "T21 legacy skill adopted" grep -q '^<!-- the-cat-concerto v' "$TMP/h21/.config/opencode/skills/herdr/SKILL.md"
-check "T21 no refusal" test -z "$(grep 'keeping it' <<<"$OUT")"
-
-# T22: no-flag re-run on installed prefix skips wizard, updates in place
+# T17: no-flag re-run on installed prefix skips wizard, updates in place
 OUT=$(printf 'x\n' | CONCERTO_NO_TUI=1 CONCERTO_STDIN=1 "$REPO/install.sh" --prefix "$TMP/h1" 2>&1)
-check "T22 update mode detected" grep -q 'updating existing install: opencode' <<<"$OUT"
-check "T22 no harness prompt" test -z "$(grep 'Select harness' <<<"$OUT")"
-check "T22 no herdr prompt" test -z "$(grep '^herdr skill:$' <<<"$OUT")"
-check "T22 agents present" grep -q '^<!-- the-cat-concerto v' "$TMP/h1/.config/opencode/agents/orchestrator.md"
-check "T22 vendored skill not refused" test -z "$(grep 'keeping it' <<<"$OUT")"
-check "T22 claude not created" test ! -f "$TMP/h1/.claude/CLAUDE.md"
+check "T17 update mode detected" grep -q 'updating existing install: opencode' <<<"$OUT"
+check "T17 no harness prompt" test -z "$(grep 'Select harness' <<<"$OUT")"
+check "T17 agents present" grep -q '^<!-- the-cat-concerto v' "$TMP/h1/.config/opencode/agents/orchestrator.md"
+check "T17 claude not created" test ! -f "$TMP/h1/.claude/CLAUDE.md"
 
-# T23: block harness detected too, user content kept, manual nag suppressed
+# T18: block harness detected too, user content kept
 OUT=$(printf 'x\n' | CONCERTO_NO_TUI=1 CONCERTO_STDIN=1 "$REPO/install.sh" --prefix "$TMP/h6" 2>&1)
-check "T23 codex update detected" grep -q 'updating existing install: codex' <<<"$OUT"
-check "T23 user content preserved" grep -q 'my codex config' "$TMP/h6/.codex/AGENTS.md"
-check "T23 single block" test "$(grep -cF '# BEGIN the-cat-concerto' "$TMP/h6/.codex/AGENTS.md")" -eq 1
-check "T23 manual nag suppressed" test -z "$(grep 'install it yourself' <<<"$OUT")"
+check "T18 codex update detected" grep -q 'updating existing install: codex' <<<"$OUT"
+check "T18 user content preserved" grep -q 'my codex config' "$TMP/h6/.codex/AGENTS.md"
+check "T18 single block" test "$(grep -cF '# BEGIN the-cat-concerto' "$TMP/h6/.codex/AGENTS.md")" -eq 1
+check "T18 no error output" test -z "$(grep -i '^error' <<<"$OUT")"
 
-# T24: multi-harness detection lists all installed
+# T19: multi-harness detection lists all installed
 "$REPO/install.sh" --harness gemini --prefix "$TMP/h1" >/dev/null 2>&1
 OUT=$(printf 'x\n' | CONCERTO_NO_TUI=1 CONCERTO_STDIN=1 "$REPO/install.sh" --prefix "$TMP/h1" 2>&1)
-check "T24 both harnesses detected" grep -q 'updating existing install: opencode, gemini (pass --harness' <<<"$OUT"
+check "T19 both harnesses detected" grep -q 'updating existing install: opencode, gemini (pass --harness' <<<"$OUT"
 
-# T25: fresh prefix still gets the wizard
-OUT=$(printf 'x\n' | CONCERTO_NO_TUI=1 CONCERTO_STDIN=1 "$REPO/install.sh" --prefix "$TMP/h25" 2>&1)
-check "T25 fresh prefix shows wizard" grep -q 'Select harness' <<<"$OUT"
+# T20: fresh prefix still gets the wizard
+OUT=$(printf 'x\n' | CONCERTO_NO_TUI=1 CONCERTO_STDIN=1 "$REPO/install.sh" --prefix "$TMP/h20" 2>&1)
+check "T20 fresh prefix shows wizard" grep -q 'Select harness' <<<"$OUT"
 
-# T26: --source value validation
-OUT=$("$REPO/install.sh" --source bogus --harness opencode --prefix "$TMP/h26" 2>&1)
-check "T26 unknown --source rejected" grep -q 'must be tag, commit, or local' <<<"$OUT"
+# T21: --source value validation
+OUT=$("$REPO/install.sh" --source bogus --harness opencode --prefix "$TMP/h21" 2>&1)
+check "T21 unknown --source rejected" grep -q 'must be tag, commit, or local' <<<"$OUT"
 
-# T27: --source local needs a checkout beside the script
-mkdir -p "$TMP/bs27"; cp "$REPO/install.sh" "$TMP/bs27/install.sh"
-OUT=$(cd "$TMP/bs27" && bash install.sh --source local --harness opencode --prefix "$TMP/h27" 2>&1)
-check "T27 local source without checkout fails" grep -q 'needs a the-cat-concerto checkout' <<<"$OUT"
+# T22: --source local needs a checkout beside the script
+mkdir -p "$TMP/bs22"; cp "$REPO/install.sh" "$TMP/bs22/install.sh"
+OUT=$(cd "$TMP/bs22" && bash install.sh --source local --harness opencode --prefix "$TMP/h22" 2>&1)
+check "T22 local source without checkout fails" grep -q 'needs a the-cat-concerto checkout' <<<"$OUT"
 
-# T28: checkout with no --source stays local (no network attempted)
-OUT=$("$REPO/install.sh" --harness opencode --prefix "$TMP/h28" 2>&1)
-check "T28 default checkout install works offline" grep -q '==> opencode' <<<"$OUT"
+# T23: checkout with no --source stays local (no network attempted)
+OUT=$("$REPO/install.sh" --harness opencode --prefix "$TMP/h23" 2>&1)
+check "T23 default checkout install works offline" grep -q '==> opencode' <<<"$OUT"
 
-# T29: opencode leaves global AGENTS.md alone (V2 injects it into workers)
-check "T29 opencode does not create AGENTS.md" test ! -f "$TMP/h1/.config/opencode/AGENTS.md"
-mkdir -p "$TMP/h29/.config/opencode"
+# T24: opencode leaves global AGENTS.md alone (V2 injects it into workers)
+check "T24 opencode does not create AGENTS.md" test ! -f "$TMP/h1/.config/opencode/AGENTS.md"
+mkdir -p "$TMP/h24/.config/opencode"
 {
   printf 'my own rules\n\n'
   printf '# BEGIN the-cat-concerto\nstale orchestrator body\n# END the-cat-concerto\n\n'
   printf 'tail rules\n'
-} > "$TMP/h29/.config/opencode/AGENTS.md"
-"$REPO/install.sh" --harness opencode --prefix "$TMP/h29" >/dev/null 2>&1
-RC29=$?
-check "T29 stale block cleanup exits 0" test "$RC29" -eq 0
-check "T29 user content before block survives" grep -q 'my own rules' "$TMP/h29/.config/opencode/AGENTS.md"
-check "T29 user content after block survives" grep -q 'tail rules' "$TMP/h29/.config/opencode/AGENTS.md"
-check_false "T29 concert block gone" grep -qF '# BEGIN the-cat-concerto' "$TMP/h29/.config/opencode/AGENTS.md"
-mkdir -p "$TMP/h29b/.config/opencode"
-printf '# BEGIN the-cat-concerto\nstale\n# END the-cat-concerto\n' > "$TMP/h29b/.config/opencode/AGENTS.md"
-"$REPO/install.sh" --harness opencode --prefix "$TMP/h29b" >/dev/null 2>&1
-check "T29 block-only AGENTS.md deleted" test ! -f "$TMP/h29b/.config/opencode/AGENTS.md"
+} > "$TMP/h24/.config/opencode/AGENTS.md"
+"$REPO/install.sh" --harness opencode --prefix "$TMP/h24" >/dev/null 2>&1
+RC24=$?
+check "T24 stale block cleanup exits 0" test "$RC24" -eq 0
+check "T24 user content before block survives" grep -q 'my own rules' "$TMP/h24/.config/opencode/AGENTS.md"
+check "T24 user content after block survives" grep -q 'tail rules' "$TMP/h24/.config/opencode/AGENTS.md"
+check_false "T24 concert block gone" grep -qF '# BEGIN the-cat-concerto' "$TMP/h24/.config/opencode/AGENTS.md"
+mkdir -p "$TMP/h24b/.config/opencode"
+printf '# BEGIN the-cat-concerto\nstale\n# END the-cat-concerto\n' > "$TMP/h24b/.config/opencode/AGENTS.md"
+"$REPO/install.sh" --harness opencode --prefix "$TMP/h24b" >/dev/null 2>&1
+check "T24 block-only AGENTS.md deleted" test ! -f "$TMP/h24b/.config/opencode/AGENTS.md"
 
-# T30: same version + changed content updates agent file in place
+# T25: same version + changed content updates agent file in place
 # (mutates src/ and restores via git — only run on a clean file)
 if [[ -z "$(git -C "$REPO" status --porcelain -- src/orchestrator.md)" ]]; then
-  sed -i.bak 's/Determine your location first, then route:/Determine your location first, then route!/' "$REPO/src/orchestrator.md"
+  sed -i.bak 's/^You are the orchestrator, not the editor\./You are the orchestrator, not the editor!/' "$REPO/src/orchestrator.md"
   OUT=$("$REPO/install.sh" --harness opencode --prefix "$TMP/h1" 2>&1)
   git -C "$REPO" checkout -- src/orchestrator.md
   rm -f "$REPO/src/orchestrator.md.bak"
-  check "T30 same-version content update" grep -q 'updated to .* content' <<<"$OUT"
-  check "T30 target got new content" grep -q 'then route!' "$TMP/h1/.config/opencode/agents/orchestrator.md"
+  check "T25 same-version content update" grep -q 'updated to .* content' <<<"$OUT"
+  check "T25 target got new content" grep -q 'not the editor!' "$TMP/h1/.config/opencode/agents/orchestrator.md"
 fi
 
-# T31: concerto plugin shipped with opencode install
-check "T31 plugin dir installed" test -f "$TMP/h1/.config/opencode/plugins/the-cat-concerto/index.ts"
-check "T31 plugin lib installed" test -f "$TMP/h1/.config/opencode/plugins/the-cat-concerto/src/lib.ts"
-check "T31 plugin package installed" test -f "$TMP/h1/.config/opencode/plugins/the-cat-concerto/package.json"
-check "T31 plugin ships no dev artifacts" test ! -d "$TMP/h1/.config/opencode/plugins/the-cat-concerto/node_modules"
+# T26: concerto plugin shipped with opencode install
+check "T26 plugin dir installed" test -f "$TMP/h1/.config/opencode/plugins/the-cat-concerto/index.ts"
+check "T26 plugin lib installed" test -f "$TMP/h1/.config/opencode/plugins/the-cat-concerto/src/lib.ts"
+check "T26 plugin package installed" test -f "$TMP/h1/.config/opencode/plugins/the-cat-concerto/package.json"
+check "T26 plugin ships no dev artifacts" test ! -d "$TMP/h1/.config/opencode/plugins/the-cat-concerto/node_modules"
+IVER=$(sed -n 's/^<!-- the-cat-concerto v\(.*\) -->$/\1/p' "$TMP/h1/.config/opencode/agents/orchestrator.md" | head -n1)
+check "T26 plugin version stamped" grep -q "\"version\": \"$IVER\"" "$TMP/h1/.config/opencode/plugins/the-cat-concerto/package.json"
 OUT=$("$REPO/install.sh" --harness opencode --prefix "$TMP/h1" 2>&1)
-check "T31 plugin re-run is a no-op" grep -q 'plugin already installed' <<<"$OUT"
+check "T26 plugin re-run is a no-op" grep -q 'plugin already installed' <<<"$OUT"
 
-# T32: worker agent carries concerto control-tool denies
-check "T32 worker denies concerto tools" grep -qF 'action: "concerto", resource: "*", effect: "deny"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
-check "T32 worker allows report" grep -qF 'action: "concerto", resource: "report", effect: "allow"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
-check "T32 worker denies all subagents" grep -qF 'action: "subagent", resource: "*", effect: "deny"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
-check "T32 worker allows cavecrew subagents" grep -qF 'action: "subagent", resource: "cavecrew-*", effect: "allow"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
+# T27: worker agent carries concerto control-tool denies
+check "T27 worker denies concerto tools" grep -qF 'action: "concerto", resource: "*", effect: "deny"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
+check "T27 worker allows report" grep -qF 'action: "concerto", resource: "report", effect: "allow"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
+check "T27 worker denies all subagents" grep -qF 'action: "subagent", resource: "*", effect: "deny"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
+check "T27 worker allows cavecrew subagents" grep -qF 'action: "subagent", resource: "cavecrew-*", effect: "allow"' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
 
-# T33: worker agent carries headless section
-check "T33 worker has completion-report rule" grep -q 'ONE concise report' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
-check "T33 worker has delegation rule" grep -q 'Delegate only when the task spec explicitly allows it' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
+# T28: worker agent carries headless section + contract
+check "T28 worker has completion-report rule" grep -q 'ONE concise report' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
+check "T28 worker has delegation rule" grep -q 'Delegate only when the task spec explicitly allows it' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
+check "T28 worker has contract heading" grep -q '^# Worker Contract$' "$TMP/h1/.config/opencode/agents/concerto-worker.md"
 
-# T34: orchestrator prompt has plugin flow + legacy fallback
-check "T34 orchestrator has headless workers section" grep -q 'Headless Workers' "$TMP/h1/.config/opencode/agents/orchestrator.md"
-check "T34 orchestrator detects concerto_spawn" grep -q 'concerto_spawn' "$TMP/h1/.config/opencode/agents/orchestrator.md"
-check "T34 herdr fallback intact" grep -q 'Delegation Flow (herdr)' "$TMP/h1/.config/opencode/agents/orchestrator.md"
-check "T34 orchestrator states subagent permission" grep -q 'subagents other than the `cavecrew-\*` presets' "$TMP/h1/.config/opencode/agents/orchestrator.md"
+# T29: orchestrator has native delegation + opencode plugin flow
+check "T29 orchestrator has native delegation section" grep -q '^# Native Delegation$' "$TMP/h1/.config/opencode/agents/orchestrator.md"
+check "T29 orchestrator has headless workers section" grep -q 'Headless Workers' "$TMP/h1/.config/opencode/agents/orchestrator.md"
+check "T29 orchestrator detects concerto_spawn" grep -q 'concerto_spawn' "$TMP/h1/.config/opencode/agents/orchestrator.md"
+check "T29 orchestrator documents brief" grep -q 'concerto_spawn(directory, spec, brief)' "$TMP/h1/.config/opencode/agents/orchestrator.md"
+check "T29 orchestrator names codex spawn_agent" grep -q 'spawn_agent' "$TMP/h1/.config/opencode/agents/orchestrator.md"
+
+# T30: no removed-transport string in any installed artifact
+check_false "T30 no legacy transport in opencode orchestrator" grep -qi "$LEGACY" "$TMP/h1/.config/opencode/agents/orchestrator.md"
+check_false "T30 no legacy transport in opencode worker" grep -qi "$LEGACY" "$TMP/h1/.config/opencode/agents/concerto-worker.md"
+check_false "T30 no legacy transport in claude block" grep -qi "$LEGACY" "$TMP/h5/.claude/CLAUDE.md"
+check_false "T30 no legacy transport in codex block" grep -qi "$LEGACY" "$TMP/h6/.codex/AGENTS.md"
+check_false "T30 no legacy transport in plugin files" grep -rqi "$LEGACY" "$TMP/h1/.config/opencode/plugins/the-cat-concerto"
+
+# T31: block contains orchestrator + contract + precedence
+check "T31 claude block has native delegation" grep -q '^# Native Delegation$' "$TMP/h5/.claude/CLAUDE.md"
+check "T31 claude block has headless section" grep -q 'Headless Workers' "$TMP/h5/.claude/CLAUDE.md"
+check "T31 claude block has precedence line" grep -q 'delegated task spec, you are the worker' "$TMP/h5/.claude/CLAUDE.md"
 
 echo
 echo "passed=$PASS failed=$FAIL"

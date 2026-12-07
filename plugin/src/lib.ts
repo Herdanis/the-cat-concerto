@@ -1,3 +1,6 @@
+import { readFileSync, statSync } from "node:fs"
+import { dirname, join } from "node:path"
+
 export type Outcome = "succeeded" | "failed" | "interrupted"
 
 export const WORKER_AGENT = "concerto-worker"
@@ -7,12 +10,37 @@ export type WorkerTag = {
     role: "worker"
     name: string
     directory: string
+    source?: string
+    worktree?: string
     task?: string
+    brief?: string
   }
 }
 
-export function workerTag(name: string, directory: string, task?: string): WorkerTag {
-  return { concerto: { role: "worker", name, directory, ...(task ? { task } : {}) } }
+export function workerTag(
+  name: string,
+  directory: string,
+  task?: string,
+  brief?: string,
+  origin?: { source?: string; worktree?: string },
+): WorkerTag {
+  return {
+    concerto: {
+      role: "worker",
+      name,
+      directory,
+      ...(origin?.source ? { source: origin.source } : {}),
+      ...(origin?.worktree ? { worktree: origin.worktree } : {}),
+      ...(task ? { task } : {}),
+      ...(brief ? { brief } : {}),
+    },
+  }
+}
+
+// One line in the human's terms: collapse whitespace, trim, cap at 280.
+export function normalizeBrief(text: string): string {
+  const collapsed = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : ""
+  return collapsed.slice(0, 280).trimEnd()
 }
 
 export function isConcertoWorker(meta: unknown): boolean {
@@ -90,6 +118,36 @@ export function worktreeSlug(task: string | undefined, base: string): string {
     .replace(/-+$/g, "")
 }
 
+// Never runs git: reads .git/HEAD directly, following a worktree's gitdir file.
+// Walks up to the repository root; detached HEAD or any read error is undefined.
+export function currentBranch(directory: string): string | undefined {
+  let current = directory
+  for (;;) {
+    const dotGit = join(current, ".git")
+    let stat: ReturnType<typeof statSync> | undefined
+    try {
+      stat = statSync(dotGit)
+    } catch {
+      // No .git here: keep walking up.
+    }
+    if (stat) {
+      try {
+        const gitDir = stat.isDirectory()
+          ? dotGit
+          : readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim()
+        if (!gitDir) return undefined
+        const head = readFileSync(join(gitDir.startsWith("/") ? gitDir : join(current, gitDir), "HEAD"), "utf8")
+        return head.trim().match(/^ref:\s*refs\/heads\/(.+)$/)?.[1]?.trim() || undefined
+      } catch {
+        return undefined
+      }
+    }
+    const parent = dirname(current)
+    if (parent === current) return undefined
+    current = parent
+  }
+}
+
 export function concertoTitle(name: string, task?: string): string {
   return `concerto: ${name}${task ? ` — ${task}` : ""}`
 }
@@ -150,6 +208,35 @@ export function endsOnReport(messages: Array<{ type?: string; content?: unknown 
 // Missing/invalid timestamps sort as 0 and keep input order (stable sort).
 const created = (message: { time?: { created?: unknown } }): number =>
   typeof message?.time?.created === "number" && Number.isFinite(message.time.created) ? message.time.created : 0
+
+// True while any subagent child is still running: the worker's own turn can
+// end before its children do, so the wake must wait for them.
+export function hasBusyChildren(children: Array<{ time?: SessionTime }>): boolean {
+  return children.some((child) => isBusy(child?.time))
+}
+
+// Newest completed report tool call, whatever turn it belongs to: the text
+// part is the worker's last report to the orchestrator.
+export function lastReportText(
+  messages: Array<{ type?: string; content?: unknown; time?: { created?: unknown } }>,
+): string {
+  const ordered = [...messages].sort((a, b) => created(a) - created(b))
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const parts = Array.isArray(ordered[i]?.content) ? (ordered[i].content as unknown[]) : []
+    for (let j = parts.length - 1; j >= 0; j--) {
+      const part = parts[j] as {
+        type?: unknown
+        name?: unknown
+        state?: { status?: unknown; input?: { text?: unknown } }
+      }
+      if (part?.type !== "tool" || (part.name !== "report" && part.name !== "concerto_report")) continue
+      if (part.state?.status !== "completed") continue
+      const text = part.state.input?.text
+      if (typeof text === "string") return text
+    }
+  }
+  return ""
+}
 
 export interface NudgeInput {
   name: string

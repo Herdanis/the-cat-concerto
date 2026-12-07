@@ -1,42 +1,49 @@
-# Other harnesses
+# Native delegation per harness
 
-`install.sh` covers opencode, claude, codex, gemini. herdr recognizes
-many more agent kinds (run `herdr agent` to list installed kinds). To
-use the orchestrator with one of them:
+`install.sh` covers opencode, claude, codex, gemini, pi, omp. Cross-repo
+delegation now runs on each harness's native subagent tool, so there are
+no worker flags, panes, or prompts to paste.
 
-1. Install the herdr skill: `herdr integration install <kind>`
-2. Place the orchestrator + worker prompts wherever your harness reads
-   global instructions (its equivalent of AGENTS.md/CLAUDE.md), or pass
-   them per-session if it supports that
-3. When spawning workers, pass your harness's non-interactive /
-   auto-approve flags after `--`:
+| Harness | Delegation transport | Notes |
+|---|---|---|
+| opencode V2 + concerto plugin | `concerto_spawn(directory, spec, brief)` | headless session; plugin wakes the orchestrator on finish or report |
+| opencode without the plugin | `subagent` tool with `concerto-worker` | in-repo work only — no cwd control |
+| codex | `spawn_agent({task_name, message})` | child inherits cwd, sandbox, model; `wait_agent` collects the answer |
+| claude | Task tool with a `general-purpose` agent | absolute target path goes in the spec |
+| gemini | none | in-repo work only |
 
-| Kind | Worker flags after `--` (examples) |
-|---|---|
-| opencode V2 + concerto plugin | headless: `concerto_spawn(directory, spec)` — no pane, no flags (default from v0.3) |
-| opencode V2 (legacy pane) | `--auto --session <id> --prompt "$(cat spec)"` (API-created session; TUI has no `--agent` flag) |
-| opencode V2 (one-shot) | `run "<task>" --agent concerto-worker --auto` |
-| opencode V1 | `-m <model> --agent concerto-worker --auto` |
-| claude | `--permission-mode acceptEdits --allowedTools "Bash(*)"` |
-| codex | `--full-auto` |
-| gemini | `--approval-mode auto` (see `gemini --help`) |
+## Workspace-root requirement
 
-Pick the opencode recipe with `opencode --version` and the presence
-of `concerto_spawn` in the orchestrator's tool catalog: plugin
-present → headless workers, no pane at all. With the plugin,
-`concerto_workers` lists your live workers and `concerto_spawn`
-refuses a duplicate for the same directory, so follow-up work goes
-through `concerto_send`. The full-screen
-TUI (`opencode`) has `--auto`. Auto-accept is safe because the
-installed `concerto-worker` agent carries its own deny floor (push,
-apply, deploy, migrate, repo create, question, subagents other than the
-`cavecrew-*` presets), which is applied after allow/ask, so
-auto-accept cannot reach those actions. `tabs.mode: auto` hides OpenCode's own tabs inside
-herdr by design. V1 keeps `--auto` on the main TUI.
+Start the orchestrator at the workspace root (the folder holding sibling
+project repos), not inside one repo. Codex children inherit your cwd and
+sandbox, and `spawn_agent` has no cwd parameter — the absolute target
+path in the task spec is the only way to point a child at a sibling
+repo. A workspace-root cwd puts every sibling repo inside the sandbox.
 
-claude workers need an allowlisted Bash tool or they stall on every
-command prompt.
+## Loop
 
-Auto-approve should cover file edits and commands; keep anything that
-mutates external state (apply/deploy/push) denied or manual — the
-worker contract expects state changes to be reported, not run.
+1. Spawn one child per target directory (independent directories in
+   parallel; never two children in one directory). The spec is
+   self-contained: absolute directory, goal, files, constraints,
+   definition of done, test command, and "run
+   `git -C <dir> rev-parse --show-toplevel` first and work only inside
+   that repo".
+2. Wait — `wait_agent` on codex, the Task result on claude, the plugin's
+   wake event on opencode.
+3. Review the diff yourself: `git -C <dir> diff` and `git -C <dir>
+   status`, and run the test command when the outcome is unclear. One
+   follow-up correction, then report the blocker.
+
+## Worker safety
+
+The opencode `concerto-worker` agent denies at the agent level: the
+question tool, subagents other than `cavecrew-*`, and the concerto
+namespace except `report`. Those cannot be unlocked by a task spec.
+
+Shell state changes (reset --hard, terraform/kubectl/helm/docker
+applies, repo create, DB migrations, force push) are denied by the
+user's global opencode permission config. This repo does not write that
+config, so those floors depend on the user's setup. For
+claude/codex/gemini/pi/omp the rules come from the Worker Contract text
+in the installed block. The contract expects state changes to be
+reported, not run.

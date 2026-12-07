@@ -1,13 +1,20 @@
 import { describe, expect, it } from "bun:test"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
   WORKER_AGENT,
   buildNudge,
   concertoTitle,
+  currentBranch,
   endsOnReport,
+  hasBusyChildren,
   isBusy,
   isConcertoWorker,
   isLive,
+  lastReportText,
   lastTurnReported,
+  normalizeBrief,
   orchestratorPrefix,
   shouldNudge,
   userSaysDone,
@@ -211,6 +218,50 @@ describe("endsOnReport", () => {
   })
 })
 
+describe("lastReportText", () => {
+  const reportCall = (text: string) => ({
+    type: "tool",
+    name: "report",
+    state: { status: "completed", input: { text } },
+  })
+
+  it("returns the newest completed report text", () => {
+    const messages = [step("assistant", [reportCall("old")], 1), step("assistant", [reportCall("new")], 2)]
+    expect(lastReportText(messages)).toBe("new")
+  })
+
+  it("ignores a text-only ending and keeps the last real report", () => {
+    const messages = [
+      step("assistant", [reportCall("worker report")], 1),
+      step("assistant", [{ type: "text", text: "closing line" }], 2),
+    ]
+    expect(lastReportText(messages)).toBe("worker report")
+  })
+
+  it("orders newest-first input by created time", () => {
+    const messages = [step("assistant", [reportCall("new")], 2), step("assistant", [reportCall("old")], 1)]
+    expect(lastReportText(messages)).toBe("new")
+  })
+
+  it("accepts concerto_report and skips failed calls", () => {
+    const messages = [
+      step("assistant", [reportCall("old")], 1),
+      step("assistant", [{ type: "tool", name: "concerto_report", state: { status: "error", input: { text: "bad" } } }], 2),
+      step(
+        "assistant",
+        [{ type: "tool", name: "concerto_report", state: { status: "completed", input: { text: "good" } } }],
+        3,
+      ),
+    ]
+    expect(lastReportText(messages)).toBe("good")
+  })
+
+  it("returns empty when no completed report exists", () => {
+    expect(lastReportText([])).toBe("")
+    expect(lastReportText([step("assistant", [{ type: "text", text: "no report" }], 1)])).toBe("")
+  })
+})
+
 describe("isBusy", () => {
   it("true when busy is newer than idle", () => {
     expect(isBusy({ busy: 200, idle: 100 })).toBe(true)
@@ -234,6 +285,35 @@ describe("isBusy", () => {
   })
 })
 
+describe("normalizeBrief", () => {
+  it("collapses whitespace and trims", () => {
+    expect(normalizeBrief("  fix\n\tthe   login  bug  ")).toBe("fix the login bug")
+  })
+
+  it("caps at 280 chars with no trailing space", () => {
+    expect(normalizeBrief("a".repeat(400))).toHaveLength(280)
+    const words = normalizeBrief("word ".repeat(100))
+    expect(words.length).toBeLessThanOrEqual(280)
+    expect(words.endsWith(" ")).toBe(false)
+  })
+
+  it("returns empty for whitespace-only input", () => {
+    expect(normalizeBrief("   \n\t ")).toBe("")
+  })
+})
+
+describe("hasBusyChildren", () => {
+  it("true when any child is busy", () => {
+    expect(hasBusyChildren([{ time: { busy: 1 } }])).toBe(true)
+    expect(hasBusyChildren([{ time: { busy: 1, idle: 2 } }, { time: { busy: 3 } }])).toBe(true)
+  })
+
+  it("false when there are no children or all are idle", () => {
+    expect(hasBusyChildren([])).toBe(false)
+    expect(hasBusyChildren([{ time: { busy: 1, idle: 2 } }, {}])).toBe(false)
+  })
+})
+
 describe("isLive", () => {
   it("false only for failed and interrupted", () => {
     expect(isLive(undefined)).toBe(true)
@@ -251,10 +331,37 @@ describe("isConcertoWorker / workerTag roundtrip", () => {
     expect(isConcertoWorker(tag)).toBe(true)
   })
 
+  it("carries the human brief when given", () => {
+    const tag = workerTag("backend", "/repo/backend", "am06", "fix the login bug")
+    expect(tag.concerto.brief).toBe("fix the login bug")
+    expect(workerTag("backend", "/repo/backend").concerto).not.toHaveProperty("brief")
+    expect(workerTag("backend", "/repo/backend", undefined, "").concerto).not.toHaveProperty("brief")
+  })
+
   it("omits the task key when absent", () => {
     expect(workerTag("backend", "/repo/backend")).toEqual({
       concerto: { role: "worker", name: "backend", directory: "/repo/backend" },
     })
+  })
+
+  it("carries the source and worktree paths when given", () => {
+    expect(workerTag("api", "/wt/x/backend", "am06", "fix it", { source: "/repo/backend", worktree: "/wt/x" })).toEqual({
+      concerto: {
+        role: "worker",
+        name: "api",
+        directory: "/wt/x/backend",
+        source: "/repo/backend",
+        worktree: "/wt/x",
+        task: "am06",
+        brief: "fix it",
+      },
+    })
+  })
+
+  it("omits source and worktree keys without an origin", () => {
+    const tag = workerTag("backend", "/repo/backend").concerto
+    expect(tag).not.toHaveProperty("source")
+    expect(tag).not.toHaveProperty("worktree")
   })
 
   it("recognizes legacy tags without a directory field", () => {
@@ -311,5 +418,52 @@ describe("worktreeSlug", () => {
     const slug = worktreeSlug("a".repeat(60), "api")
     expect(slug.length).toBeLessThanOrEqual(40)
     expect(slug.endsWith("-")).toBe(false)
+  })
+})
+
+const scratch = () => mkdtempSync(join(tmpdir(), "concerto-branch-"))
+
+describe("currentBranch", () => {
+  it("reads the branch from .git/HEAD", () => {
+    const root = scratch()
+    try {
+      mkdirSync(join(root, ".git"))
+      writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/feature/x\n")
+      expect(currentBranch(root)).toBe("feature/x")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("follows a worktree .git file's gitdir", () => {
+    const root = scratch()
+    try {
+      const gitDir = join(root, "repo.git")
+      mkdirSync(gitDir)
+      writeFileSync(join(gitDir, "HEAD"), "ref: refs/heads/wt-branch\n")
+      const worktree = join(root, "wt")
+      mkdirSync(worktree)
+      writeFileSync(join(worktree, ".git"), `gitdir: ${gitDir}\n`)
+      expect(currentBranch(worktree)).toBe("wt-branch")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("returns undefined for a detached HEAD", () => {
+    const root = scratch()
+    try {
+      mkdirSync(join(root, ".git"))
+      writeFileSync(join(root, ".git", "HEAD"), "0123456789abcdef0123456789abcdef01234567\n")
+      expect(currentBranch(root)).toBeUndefined()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("returns undefined for a missing directory", () => {
+    const gone = scratch()
+    rmSync(gone, { recursive: true, force: true })
+    expect(currentBranch(gone)).toBeUndefined()
   })
 })

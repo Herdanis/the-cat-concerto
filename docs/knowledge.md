@@ -1,19 +1,30 @@
 # Known Issues
 
-## Two-Editor Protocol Quirks (herdr + modal editors)
-
-- **esc wipes unsubmitted paste**: pressing esc exits insert/paste mode, discarding any text not yet committed to the editor buffer. Submit sequence is `esc && sleep 1 && enter` — esc clears partial paste, enter submits committed prompt.
-- **enter needs marker landed**: after esc, prompt submission marker must be visible before pressing enter. `sleep 1` gap gives settle time. Large pastes: extend to `sleep 2` and verify with `agent read --source visible` first.
-- **Paste-drop in normal mode**: vim plugin may leave editor in normal mode after previous submit, swallowing pastes. Recovery: `i` (insert mode) → re-prompt → wait for settle → `esc + enter`.
-- **Probe contamination**: diagnostic probes or stray text in paste are visible in `agent read --source visible` before submission. Always scan visible buffer before pressing enter.
-
 ## OpenCode V2 Delegation
 
-- **Paste/esc recovery is not for opencode**: the `esc && enter` submit dance in the orchestrator applies only to modal-editor harnesses (claude, codex, gemini, opencode V1). A V2 orchestrator prompts and reads through the HTTP API and never sends keys.
-- **`--prompt` submits at launch on the TUI**: the full-screen `opencode` takes the spec as a launch argument, so there is no paste step at all — no `esc`/`enter`, no `agent_prompt_stalled`.
-- **The TUI has no `--agent` flag**: the session must be created with the agent via the API (`POST /api/session` with `"agent":"concerto-worker"`), then attached with `--session "$SID"`.
-- **`--auto` lives on the TUI and `run`**: it is safe because agent deny rules outrank auto-approval (denies are checked after allow/ask).
-- **No orchestrator body in `~/.config/opencode/AGENTS.md`**: V2 injects the global AGENTS.md into every session, workers included — an installed concert block puts the orchestrator persona into worker panes and duplicates the agent system prompt. The installer now only strips a stale block from that file.
+- **Plugin detection is the switch**: `concerto_spawn` in the
+  orchestrator's tool catalog means headless workers. Without it,
+  opencode delegates through its `subagent` tool, which has no cwd
+  control — in-repo work only.
+- **`--auto` is safe for agent-level denies**: the worker agent's
+  question, non-`cavecrew-*` subagent, and concerto-namespace denies
+  outrank auto-approval (denies are checked after allow/ask). Shell
+  state changes — apply, deploy, push, migrate, repo create — are not
+  denied by the agent; they depend on the user's global opencode
+  permission floors, which this repo does not write.
+- **No orchestrator body in `~/.config/opencode/AGENTS.md`**: V2
+  injects the global AGENTS.md into every session, workers included.
+  The installer only strips a stale block from that file.
+
+## Codex Native Subagents
+
+- **No cwd parameter**: `spawn_agent` takes only `task_name` and
+  `message`; the child inherits the parent's cwd and sandbox. Run the
+  orchestrator at the workspace root so sibling repos are inside the
+  child's sandbox, and put the absolute target path in the task spec.
+- **Model and sandbox are inherited**: pass no override unless the task
+  needs one; the child's final answer comes back to the orchestrator.
+  Spawn several children first, then `wait_agent` on each.
 
 ## macOS test.py symlink false-negative
 

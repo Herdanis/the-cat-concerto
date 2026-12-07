@@ -3,11 +3,15 @@ import {
   WORKER_AGENT,
   buildNudge,
   concertoTitle,
+  currentBranch,
+  hasBusyChildren,
   isBusy,
   isConcertoWorker,
   isLive,
   endsOnReport,
+  lastReportText,
   lastTurnReported,
+  normalizeBrief,
   orchestratorPrefix,
   shouldNudge,
   workerDenyRules,
@@ -60,7 +64,22 @@ const lastAssistantText = (messages: Array<{ type: string; content?: unknown }>)
   return ""
 }
 
-type WorkerMeta = { name: string; directory: string; task?: string }
+type Tokens = { input?: number; output?: number }
+
+const costOf = (value?: number): number => (typeof value === "number" && Number.isFinite(value) ? value : 0)
+const tokensOf = (value?: Tokens): { input: number; output: number } => ({
+  input: value?.input ?? 0,
+  output: value?.output ?? 0,
+})
+
+type WorkerMeta = {
+  name: string
+  directory: string
+  source?: string
+  worktree?: string
+  task?: string
+  brief?: string
+}
 
 // Newest real user message: worker reports and orchestrator synthetics carry
 // metadata.concerto and never count as user approval.
@@ -86,11 +105,21 @@ const newestUserText = (
 const workerMeta = (info: { metadata?: unknown }): WorkerMeta => {
   const concerto = (info.metadata as { concerto?: unknown } | undefined)?.concerto
   if (typeof concerto !== "object" || concerto === null) return { name: "worker", directory: "" }
-  const meta = concerto as { name?: unknown; directory?: unknown; task?: unknown }
+  const meta = concerto as {
+    name?: unknown
+    directory?: unknown
+    source?: unknown
+    worktree?: unknown
+    task?: unknown
+    brief?: unknown
+  }
   return {
     name: typeof meta.name === "string" ? meta.name : "worker",
     directory: typeof meta.directory === "string" ? meta.directory : "",
+    ...(typeof meta.source === "string" ? { source: meta.source } : {}),
+    ...(typeof meta.worktree === "string" ? { worktree: meta.worktree } : {}),
     ...(typeof meta.task === "string" ? { task: meta.task } : {}),
+    ...(typeof meta.brief === "string" ? { brief: meta.brief } : {}),
   }
 }
 
@@ -105,6 +134,10 @@ const route = (info: { parentID?: string | null; agent?: string }): string =>
 
 const MOVE_DEADLINE_MS = 3000
 const NUDGE_DEDUPE_MS = 60_000
+
+// One dedupe map per process: every per-location plugin instance shares it,
+// so a completion seen by several instances still yields one nudge.
+const nudged: Map<string, number> = ((globalThis as any).__concertoNudged ??= new Map())
 
 // session.move lands at the next delivery boundary, so reads right after it can
 // still show the pre-move directory. Poll until the target shows up; anything
@@ -139,22 +172,35 @@ export default Plugin.define({
       tools.add({
         name: "spawn",
         description:
-          "Spawn a headless concerto-worker session in a target directory with a task spec. Returns sessionID, name, and attach command. " +
+          "Spawn a headless concerto-worker session in a target directory with a task spec. Returns sessionID, name, brief, and attach command. " +
+          "brief is required: one line in the human's terms — what they asked and why — stored with the worker and echoed by workers/collect/events. " +
           "Refuses when a live worker for the same directory already exists under you — use concerto_send on that session instead. " +
-          "Pass parallel: true only for genuine parallel work in one directory. " +
-          "worktree: true creates a git worktree in your own project and spawns the worker there — create-only, concerto never removes it (the human runs wt remove); " +
-          "cross-repo spawns pass an absolute directory without the flag. " +
+          "Pass parallel: true only for genuine parallel work in one directory; it applies to non-worktree spawns only. " +
+          "worktree: true creates a fresh worktree through OpenCode's worktree API, works for any target repository including sibling repos, starts from the target checkout's current branch, keeps subdirectories; concerto never removes it (the human removes it with their worktree tool). " +
           "name defaults to the directory basename and is stable identity; task is a short task id shown in the title only.",
         input: schema(
           {
             directory: { type: "string", description: "Absolute or repo-relative target working directory" },
             spec: { type: "string", description: "Self-contained task spec: goal, files, constraints, test command" },
+            brief: {
+              type: "string",
+              minLength: 1,
+              description:
+                "One line in the human's terms: what they asked and why. Stored with the worker and echoed by workers/collect/events.",
+            },
             task: { type: "string", description: "Short task id (e.g. am06-policy). Title only, not identity." },
-            parallel: { type: "boolean", description: "Allow a second live worker in the same directory (default false)" },
-            worktree: { type: "boolean", description: "Create a git worktree in your own project and spawn there (default false)" },
-            branch: { type: "string", description: "Worktree branch slug override (defaults to the task id)" },
+            parallel: {
+              type: "boolean",
+              description: "Allow a second live worker in the same directory, non-worktree spawns only (default false)",
+            },
+            worktree: {
+              type: "boolean",
+              description:
+                "Create a fresh worktree through OpenCode's worktree API and spawn there (default false)",
+            },
+            branch: { type: "string", description: "Worktree name override (defaults to the task id)" },
           },
-          ["directory", "spec"],
+          ["directory", "spec", "brief"],
         ),
         options: { namespace: "concerto", codemode: false },
         async execute(raw, context) {
@@ -162,36 +208,29 @@ export default Plugin.define({
           const input = raw as {
             directory: string
             spec: string
+            brief: string
             task?: string
             parallel?: boolean
             worktree?: boolean
             branch?: string
           }
+          const brief = normalizeBrief(input.brief)
+          if (!brief) {
+            return { content: "concerto: brief is required — one line in the human's terms" }
+          }
           const own = await ctx.session.get({ sessionID: context.sessionID })
-          let directory = input.directory.startsWith("/")
+          const directory = input.directory.startsWith("/")
             ? input.directory
             : `${(own.location?.directory ?? ctx.location.directory).replace(/\/+$/, "")}/${input.directory}`
-          let name = directory.split("/").filter(Boolean).pop() ?? "worker"
-          if (input.worktree) {
-            const slug = worktreeSlug(input.branch ?? input.task, name)
-            const projectID = ctx.location.project?.id
-            if (!ctx.worktree?.create || !projectID) {
-              return {
-                content:
-                  "concerto: worktree create unavailable — this session has no worktree API or project context; spawn without worktree or pass an absolute directory",
-              }
-            }
-            try {
-              const created = await ctx.worktree.create({ projectID, name: slug })
-              directory = created.directory
-              name = `wt-${slug}`
-            } catch (error) {
-              return {
-                content: `concerto: worktree create failed: ${error instanceof Error ? error.message : String(error)}`,
-              }
-            }
+          const name = directory.split("/").filter(Boolean).pop() ?? "worker"
+          const isolated = input.worktree === true
+
+          if (isolated && !ctx.worktree?.create) {
+            return { content: "concerto: worktree API unavailable — spawn without worktree: true" }
           }
-          if (!input.parallel) {
+          // Worktree spawns land on a fresh path, so the duplicate gate only
+          // guards direct spawns.
+          if (!isolated && !input.parallel) {
             const existing = (await owned(context.sessionID, directory)).find((info) => isLive(info.outcome))
             if (existing) {
               return {
@@ -205,7 +244,7 @@ export default Plugin.define({
             location: { directory },
             parentID: context.sessionID,
             title: concertoTitle(name, input.task),
-            metadata: workerTag(name, directory, input.task),
+            metadata: workerTag(name, directory, input.task, brief),
             permissions: workerDenyRules(),
           })
           // The per-location plugin instance ignores create's location — move
@@ -213,7 +252,7 @@ export default Plugin.define({
           // move lets the worker's first turn run without its spec.
           await ctx.session.move({ sessionID: worker.id, directory })
           const landed = await waitForMove(ctx, worker.id, directory)
-          if (landed.location?.directory !== directory) {
+          if (landed.location?.directory !== directory || (isolated && !landed.projectID)) {
             // A session left unspecced would stay "live" and trip the
             // duplicate gate on the next attempt.
             await ctx.session.update({ sessionID: worker.id, archived: true })
@@ -221,22 +260,93 @@ export default Plugin.define({
               content: `concerto: session ${worker.id} did not move to ${directory} (at ${landed.location?.directory ?? "unknown"}) — no spec sent, no turn started, session archived`,
             }
           }
+          if (!isolated) {
+            await ctx.session.synthetic({
+              sessionID: worker.id,
+              text: `${orchestratorPrefix()}\nHuman request: ${brief}\n\n${input.spec}`,
+              delivery: "steer",
+              metadata: PROVENANCE(context.sessionID, "orchestrator"),
+            })
+            await ctx.session.update({ sessionID: worker.id, archived: true })
+            return {
+              content: JSON.stringify({
+                sessionID: worker.id,
+                name,
+                brief,
+                task: input.task,
+                directory,
+                attach: `opencode --session ${worker.id}`,
+              }),
+            }
+          }
+          // A non-empty worktree list means a git repository: the root row
+          // always exists. A lookup error or a non-git target must fail here,
+          // never fall back to the user's checkout.
+          let worktrees: Array<{ directory: string }>
+          try {
+            worktrees = await ctx.worktree.list({ projectID: landed.projectID })
+          } catch (error) {
+            await ctx.session.update({ sessionID: worker.id, archived: true })
+            return {
+              content: `concerto: worktree lookup failed at ${directory}: ${error instanceof Error ? error.message : String(error)} — spawn without worktree: true, session archived`,
+            }
+          }
+          if (worktrees.length === 0) {
+            await ctx.session.update({ sessionID: worker.id, archived: true })
+            return {
+              content: `concerto: worktree requires a git repository at ${directory} — spawn without worktree: true, session archived`,
+            }
+          }
+          const base = currentBranch(directory)
+          const slug = worktreeSlug(input.branch ?? input.task, name)
+          let created: { directory: string }
+          try {
+            created = await ctx.worktree.create({
+              projectID: landed.projectID,
+              name: slug,
+              ...(base ? { branch: base } : {}),
+            })
+          } catch (error) {
+            await ctx.session.update({ sessionID: worker.id, archived: true })
+            return {
+              content: `concerto: worktree create failed: ${error instanceof Error ? error.message : String(error)} — session archived`,
+            }
+          }
+          const finalDirectory = landed.subpath ? `${created.directory}/${landed.subpath}` : created.directory
+          await ctx.session.move({ sessionID: worker.id, directory: finalDirectory })
+          const moved = await waitForMove(ctx, worker.id, finalDirectory)
+          if (moved.location?.directory !== finalDirectory) {
+            await ctx.session.update({ sessionID: worker.id, archived: true })
+            return {
+              content: `concerto: session ${worker.id} did not move to ${finalDirectory} (at ${moved.location?.directory ?? "unknown"}) — worktree left at ${created.directory}, session archived`,
+            }
+          }
           await ctx.session.synthetic({
             sessionID: worker.id,
-            text: `${orchestratorPrefix()}\n${input.spec}`,
+            text: `${orchestratorPrefix()}\nHuman request: ${brief}\n\n${input.spec}`,
             delivery: "steer",
             metadata: PROVENANCE(context.sessionID, "orchestrator"),
           })
-          await ctx.session.update({ sessionID: worker.id, archived: true })
+          await ctx.session.update({
+            sessionID: worker.id,
+            metadata: workerTag(name, finalDirectory, input.task, brief, {
+              source: directory,
+              worktree: created.directory,
+            }),
+            archived: true,
+          })
           return {
             content: JSON.stringify({
               sessionID: worker.id,
               name,
+              brief,
               task: input.task,
-              directory,
+              directory: finalDirectory,
+              worktree: created.directory,
               attach: `opencode --session ${worker.id}`,
             }),
-          }        },
+          }
+        },
       })
 
       tools.add({
@@ -249,18 +359,24 @@ export default Plugin.define({
         async execute(raw, context) {
           await assertConcerto(ctx, context, "workers")
           const input = raw as { directory?: string }
-          const entries = (await owned(context.sessionID, input.directory)).map((info) => {
+          const entries = (await owned(context.sessionID)).map((info) => {
             const meta = workerMeta(info)
             return {
               name: meta.name,
               task: meta.task,
+              ...(meta.brief ? { brief: meta.brief } : {}),
               sessionID: info.id,
               directory: meta.directory || info.location?.directory,
+              source: meta.source,
+              worktree: meta.worktree,
               busy: isBusy(info.time),
               outcome: info.outcome,
             }
           })
-          return { content: JSON.stringify(entries) }
+          const matches = entries.filter(
+            (entry) => !input.directory || entry.directory === input.directory || entry.source === input.directory,
+          )
+          return { content: JSON.stringify(matches) }
         },
       })
 
@@ -312,10 +428,32 @@ export default Plugin.define({
           if (!userSaysDone(newestUserText(messages))) {
             return { content: "concerto: kill needs the user's explicit done/finish/close — ask the user before ending a worker" }
           }
+          const childrenRemoved: string[] = []
+          const children = (await ctx.session.list({ parentID: input.sessionID })).data
+          for (const child of children) {
+            try {
+              if (isBusy(child.time)) await ctx.session.interrupt({ sessionID: child.id })
+            } catch {
+              // A child already gone must not block the next removal.
+            }
+            try {
+              await ctx.session.remove({ sessionID: child.id })
+              childrenRemoved.push(child.id)
+            } catch {
+              // Keep removing: the worker removal must still run.
+            }
+          }
           const interrupted = isBusy(info.time)
           if (interrupted) await ctx.session.interrupt({ sessionID: input.sessionID })
           await ctx.session.remove({ sessionID: input.sessionID })
-          return { content: JSON.stringify({ sessionID: input.sessionID, killed: true, interrupted }) }
+          return {
+            content: JSON.stringify({
+              sessionID: input.sessionID,
+              killed: true,
+              interrupted,
+              childrenRemoved,
+            }),
+          }
         },
       })
 
@@ -345,7 +483,7 @@ export default Plugin.define({
       tools.add({
         name: "collect",
         description:
-          "Collect a worker session's outcome: outcome, cost, tokens, title, and the last assistant text. Only the worker's owning orchestrator may collect.",
+          "Collect a worker session's outcome: brief, task, outcome, cost, tokens, title, last report, and its subagent children with per-child cost/tokens. Only the worker's owning orchestrator may collect.",
         input: schema({ sessionID: { type: "string", description: "Worker session id" } }, ["sessionID"]),
         options: { namespace: "concerto", codemode: false },
         async execute(raw, context) {
@@ -356,15 +494,57 @@ export default Plugin.define({
             return { content: ownerError(input.sessionID, info.parentID, context.sessionID) }
           }
           const messages = await ctx.session.context({ sessionID: input.sessionID })
+          const meta = workerMeta(info)
+          const children = (await ctx.session.list({ parentID: input.sessionID })).data
+          const childRows = []
+          for (const child of children) {
+            let tail = ""
+            try {
+              tail = lastAssistantText(await ctx.session.context({ sessionID: child.id })).trim().slice(-300)
+            } catch {
+              // Unreadable child history must not fail the whole collect.
+            }
+            childRows.push({
+              sessionID: child.id,
+              agent: child.agent,
+              outcome: child.outcome,
+              busy: isBusy(child.time),
+              cost: costOf(child.cost),
+              tokens: tokensOf(child.tokens),
+              lastAssistantText: tail,
+            })
+          }
+          const childCost = children.reduce((sum, child) => sum + costOf(child.cost), 0)
+          const childTokens = children.reduce(
+            (sum, child) => {
+              const tokens = tokensOf(child.tokens)
+              return { input: sum.input + tokens.input, output: sum.output + tokens.output }
+            },
+            { input: 0, output: 0 },
+          )
+          const workerTokens = tokensOf(info.tokens)
           return {
             content: JSON.stringify({
+              brief: meta.brief,
+              task: meta.task,
               outcome: info.outcome,
               cost: info.cost,
               tokens: info.tokens,
               title: info.title,
               directory: info.location?.directory,
+              source: meta.source,
+              worktree: meta.worktree,
               busy: isBusy(info.time),
               lastAssistantText: lastAssistantText(messages),
+              lastReport: lastReportText(messages),
+              children: childRows,
+              childCost,
+              childTokens,
+              totalCost: costOf(info.cost) + childCost,
+              totalTokens: {
+                input: workerTokens.input + childTokens.input,
+                output: workerTokens.output + childTokens.output,
+              },
             }),
           }
         },
@@ -379,26 +559,50 @@ export default Plugin.define({
     // session, and delivery goes to that same parent. Steer delivery lands
     // even inside a busy turn. Two loops drive the same sendNudge.
     const controller = new AbortController()
-    // Cross-loop dedupe: one nudge per worker per 60s, whichever loop got there first.
-    const nudged = new Map<string, number>()
     const sendNudge = async (info: Awaited<ReturnType<typeof ctx.session.get>>, outcome: Outcome) => {
+      // Subagent children inherit worker metadata but never the worker agent,
+      // so only real workers are nudgable.
+      if (info.agent !== WORKER_AGENT) return
       const last = nudged.get(info.id)
       if (last !== undefined && Date.now() - last < NUDGE_DEDUPE_MS) return
       if (!info.parentID) return
+      // A worker whose subagent children still run has not really finished:
+      // wait for them, and leave the dedupe unstamped so a later event lands.
+      try {
+        const children = (await ctx.session.list({ parentID: info.id })).data
+        if (hasBusyChildren(children)) return
+      } catch {
+        // Unreadable children must not block the wake.
+      }
+      // Atomic check-and-set, before any further await: the execution loop and
+      // the idle loop race the same completion and only one may pass.
+      const seen = nudged.get(info.id)
+      if (seen !== undefined && Date.now() - seen < NUDGE_DEDUPE_MS) return
+      nudged.set(info.id, Date.now())
       let messages: Awaited<ReturnType<typeof ctx.session.context>> = []
       try {
         messages = await ctx.session.context({ sessionID: info.id })
-        if (lastTurnReported(messages)) return
+        if (lastTurnReported(messages)) {
+          nudged.delete(info.id)
+          return
+        }
+        // Spawn/move fires succeeded before the first turn: no assistant
+        // message means no real completion, so release the stamp for the
+        // wake that follows the actual turn.
+        if (outcome === "succeeded" && !messages.some((message) => message.type === "assistant")) {
+          nudged.delete(info.id)
+          return
+        }
       } catch {
         // No history readable: fall through and send the nudge.
       }
-      nudged.set(info.id, Date.now())
       const meta = workerMeta(info)
       const tail = lastAssistantText(messages).trim().slice(-300)
       await ctx.session.synthetic({
         sessionID: info.parentID,
         text: [
           buildNudge({ name: meta.name, sid: info.id, directory: meta.directory, outcome }),
+          ...(meta.brief ? [`human: ${meta.brief}`] : []),
           `cost $${info.cost.toFixed(4)} · tokens ${info.tokens.input}/${info.tokens.output}`,
           ...(tail ? [tail] : []),
         ].join("\n"),

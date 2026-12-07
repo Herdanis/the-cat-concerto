@@ -12,15 +12,14 @@ fi
 ORIG_ARGS=("$@")
 HARNESS=""
 HARNESS_MULTI=""
-HERDR_SKILL="manual"
 PREFIX=""
 FORCE=0
 SOURCE="auto"   # auto | tag | commit | local
 FAILED=0
-INTERACTIVE_USED=0
 BLOCK_BEGIN="# BEGIN the-cat-concerto"
 BLOCK_END="# END the-cat-concerto"
 HARNESS_KINDS="opencode claude codex gemini pi omp"
+PRECEDENCE="If you received a delegated task spec, you are the worker: follow the worker contract at the end of this block and ignore the orchestrator sections above."
 
 usage() {
   cat >&2 <<EOF
@@ -33,7 +32,6 @@ Or the one-liner (no clone needed):
 
 Options:
   --harness X[,Y...]           one or more of: opencode claude codex gemini pi omp
-  --herdr-skill manual|vendor  herdr skill source (default: manual)
   --source tag|commit|local    files source: latest tag (default), latest
                                main commit, or checkout beside script
   --prefix DIR                 install root (default: \$HOME)
@@ -49,7 +47,6 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --harness)     HARNESS="${2:?missing value}" ; shift 2 ;;
-    --herdr-skill) HERDR_SKILL="${2:?missing value}" ; shift 2 ;;
     --source)      SOURCE="${2:?missing value}" ; shift 2 ;;
     --prefix)      PREFIX="${2:?missing value}" ; shift 2 ;;
     --force)       FORCE=1 ; shift ;;
@@ -158,7 +155,8 @@ fi
 # resolved tag tarball (which has no .git for describe to read)
 if [[ -n "${CONCERTO_VERSION_TAG:-}" ]]; then
   VERSION="$CONCERTO_VERSION_TAG"
-elif V="$(git -C "$SRCDIR" describe --tags --exact-match 2>/dev/null)"; then
+elif [[ -z "$(git -C "$SRCDIR" status --porcelain 2>/dev/null)" ]] \
+  && V="$(git -C "$SRCDIR" describe --tags --exact-match 2>/dev/null)"; then
   VERSION="$V"
 else
   VERSION="$(tr -d '[:space:]' < "$SRCDIR/VERSION")"
@@ -166,17 +164,6 @@ fi
 VERSION="${VERSION#v}"
 MARKER="the-cat-concerto v$VERSION"
 ROOT="${PREFIX:-$HOME}"
-
-# ============================================
-# Prerequisites (informational only)
-# ============================================
-HERDR_PRESENT=0
-command -v herdr >/dev/null 2>&1 && HERDR_PRESENT=1
-if [[ "$HERDR_PRESENT" -eq 0 ]]; then
-  echo "warn: herdr not found in PATH — the orchestrator cannot delegate"
-  echo "      until it is installed: brew install herdr (or https://herdr.dev)"
-  echo "      installing prompts anyway."
-fi
 
 # ============================================
 # Interactive mode (no flags, tty present)
@@ -198,21 +185,6 @@ detect_installed() { # echoes space-separated harnesses with concert markers
       printf '%s ' "$h"
     fi
   done
-}
-
-infer_herdr_skill() { # echoes vendor|manual from prior install evidence
-  local f="$ROOT/.config/opencode/skills/herdr/SKILL.md"
-  if [[ -f "$f" ]] && grep -q '^<!-- the-cat-concerto v' "$f"; then echo vendor; return; fi
-  for f in "$ROOT/.claude/CLAUDE.md" "$ROOT/.codex/AGENTS.md" "$ROOT/.gemini/GEMINI.md" \
-           "$ROOT/.pi/agent/AGENTS.md" "$ROOT/.omp/agent/AGENTS.md"; do
-    if [[ -f "$f" ]] && grep -q '^name: herdr' "$f"; then
-      if grep -q '^<!-- the-cat-concerto' "$f"; then
-        continue   # our own vendored inline skill, not herdr-managed
-      fi
-      echo vendor; return
-    fi
-  done
-  echo manual
 }
 
 # Renders a selection screen. Sets SELECTED[] (names) and returns 0 on
@@ -369,30 +341,6 @@ choose_harnesses() {
   return 0
 }
 
-# Select herdr skill option. Echoes: run|vendor|skip
-choose_skill() {
-  local opts=("Run herdr integration install now" "Install bundled snapshot (vendor)" "Skip")
-  if [[ "$HERDR_PRESENT" -eq 0 ]]; then
-    opts=("Install bundled snapshot (vendor)" "Skip")
-  fi
-  SEL_TITLE="herdr skill:"
-  SEL_ITEMS=("${opts[@]}")
-  SEL_MULTI=0
-  if [[ "${CONCERTO_NO_TUI:-}" == "1" ]]; then
-    num_select || return 1
-  else
-    tui_select || return 1
-  fi
-  local pick="${SELECTED[0]}"
-  case "$pick" in
-    "Run herdr integration install now")          echo "run" ;;
-    "Install bundled snapshot (vendor)")          echo "vendor" ;;
-    "Skip")                                       echo "skip" ;;
-    *) echo "skip" ;;
-  esac
-  return 0
-}
-
 UPDATE_MODE=0
 if [[ -z "$HARNESS" ]]; then
   DETECTED="$(detect_installed)"
@@ -400,23 +348,13 @@ if [[ -z "$HARNESS" ]]; then
     UPDATE_MODE=1
     HARNESS_MULTI="$DETECTED"
     DETECTED="${DETECTED% }"
-    HERDR_SKILL="$(infer_herdr_skill)"
     echo "updating existing install: ${DETECTED// /, } (pass --harness to add or change)"
   elif have_tty || [[ "${CONCERTO_NO_TUI:-}" == "1" ]]; then
-    INTERACTIVE_USED=1
-    while true; do
-      HARNESS_MULTI="$(choose_harnesses || true)"
-      if [[ -z "${HARNESS_MULTI:-}" ]]; then
-        echo "cancelled."
-        exit 0
-      fi
-      if SKILL_PICK="$(choose_skill)"; then break; fi
-    done
-    case "${SKILL_PICK:-skip}" in
-      run)    HERDR_SKILL="manual"; RUN_HERDR=1 ;;
-      vendor) HERDR_SKILL="vendor" ;;
-      *)      HERDR_SKILL="manual" ;;
-    esac
+    HARNESS_MULTI="$(choose_harnesses || true)"
+    if [[ -z "${HARNESS_MULTI:-}" ]]; then
+      echo "cancelled."
+      exit 0
+    fi
   else
     usage
   fi
@@ -440,16 +378,6 @@ for _x in "${_h[@]}"; do
     *) echo "error: unknown harness '$_x' (opencode|claude|codex|gemini|pi|omp)" >&2; exit 2 ;;
   esac
 done
-case "$HERDR_SKILL" in
-  manual|vendor) ;;
-  *) echo "error: --herdr-skill must be manual or vendor" >&2; exit 2 ;;
-esac
-
-if [[ "$HERDR_SKILL" == manual && "${RUN_HERDR:-0}" -ne 1 && "$UPDATE_MODE" -eq 0 && "$INTERACTIVE_USED" -eq 0 ]]; then
-  for h in "${SELECTED_HARNESS[@]}"; do
-    echo "herdr skill: install it yourself with: herdr integration install $h"
-  done
-fi
 
 # ============================================
 # Install helpers
@@ -481,30 +409,6 @@ install_agent_file() { # <target> <rendered-temp>
     mkdir -p "$(dirname "$target")"
     cat "$rendered" > "$target"
     echo "  installed: $target"
-  fi
-}
-
-install_skill() { # <target>
-  local target="$1" src="$SRCDIR/vendor/herdr-skill/SKILL.md" rendered
-  rendered="$(mktemp)"
-  { cat "$src"; printf '\n<!-- %s -->\n' "$MARKER"; } > "$rendered"
-  if [[ ! -f "$target" ]]; then
-    mkdir -p "$(dirname "$target")"
-    cat "$rendered" > "$target"
-    echo "  vendored herdr skill: $target"
-  elif cmp -s "$rendered" "$target"; then
-    rm -f "$rendered"
-    echo "  herdr skill already vendored ($VERSION): $target"
-  elif grep -q '^<!-- the-cat-concerto v' "$target" || cmp -s "$src" "$target"; then
-    # ours (marked, or legacy markerless copy) — update in place
-    cat "$rendered" > "$target"
-    echo "  updated herdr skill to $VERSION: $target"
-  elif [[ "$FORCE" -eq 0 ]]; then
-    rm -f "$rendered"
-    echo "  herdr skill exists and differs (herdr-managed?) — keeping it (use --force to replace): $target" >&2
-  else
-    cat "$rendered" > "$target"
-    echo "  overwrote herdr skill (forced): $target"
   fi
 }
 
@@ -574,17 +478,6 @@ remove_block() { # <file> — strips our marked block, keeps everything else
 # ============================================
 # Per-harness install
 # ============================================
-run_herdr_integration() { # <harness>
-  local h="$1"
-  echo "herdr skill: running: herdr integration install $h"
-  if herdr integration install "$h"; then
-    echo "  herdr skill installed for $h"
-  else
-    echo "  warn: herdr integration install $h failed — run it yourself later" >&2
-  fi
-}
-
-SUMMARY_SKIPPED=()
 
 for H in "${SELECTED_HARNESS[@]}"; do
   echo "==> $H"
@@ -602,7 +495,6 @@ for H in "${SELECTED_HARNESS[@]}"; do
       cat "$SRCDIR/harness/opencode/worker-plugin.md"; } > "$R2"
     install_agent_file "$BASE/agents/orchestrator.md" "$R1"
     install_agent_file "$BASE/agents/concerto-worker.md" "$R2"
-    [[ "$HERDR_SKILL" == vendor ]] && install_skill "$BASE/skills/herdr/SKILL.md"
 
     PLUG_DST="$BASE/plugins/the-cat-concerto"
     if [[ -f "$PLUG_DST/package.json" ]] && grep -q "\"version\": \"$VERSION\"" "$PLUG_DST/package.json"; then
@@ -629,29 +521,15 @@ for H in "${SELECTED_HARNESS[@]}"; do
     CONTENT="$(mktemp)"
     {
       printf '<!-- %s -->\n\n' "$MARKER"
+      printf '%s\n\n' "$PRECEDENCE"
       cat "$SRCDIR/src/orchestrator.md"
       echo
       cat "$SRCDIR/src/worker.md"
-      if [[ "$HERDR_SKILL" == vendor ]]; then
-        echo
-        cat "$SRCDIR/vendor/herdr-skill/SKILL.md"
-      fi
     } > "$CONTENT"
     install_block "$BLOCK_FILE" "$CONTENT"
     rm -f "$CONTENT"
-  fi
-
-  if [[ "${RUN_HERDR:-0}" -eq 1 ]]; then
-    run_herdr_integration "$H"
-  elif [[ "$HERDR_SKILL" == manual && "$INTERACTIVE_USED" == 1 ]]; then
-    SUMMARY_SKIPPED+=("$H")
   fi
 done
 
 [[ "$FAILED" -eq 0 ]] || exit 1
 echo "done ($MARKER)."
-
-for h in "${SUMMARY_SKIPPED[@]:-}"; do
-  [[ -z "$h" ]] && continue
-  echo "herdr skill not installed — run: herdr integration install $h"
-done
