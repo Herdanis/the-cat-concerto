@@ -67,10 +67,11 @@ it genuinely matches: do not stack skills for a simple edit.
 # ============================================
 
 Never run commands that change real state — terraform/kubectl apply,
-database migrations, deploys, destroys, repo creation. The global shell
-floors in the user's opencode config hard-deny them, so no task spec can
-unlock them: write the change instead — code, IaC files, manifests,
-migrations — and report the exact command for the human to run.
+database migrations, deploys, destroys, repo creation. Where your
+harness provides a permission floor, it hard-denies them, so no task
+spec can unlock them; where it does not, treat this as a hard rule:
+write the change instead — code, IaC files, manifests, migrations — and
+report the exact command for the human to run.
 
 Never commit, push, or stash on your own initiative. A commit is allowed
 only when the task spec explicitly names it (the orchestrator passing the

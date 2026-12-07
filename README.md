@@ -96,8 +96,10 @@ Watch any worker live with
 
 Block-mode harnesses get one block: a precedence line ("if you
 received a delegated task spec, you are the worker"), the
-orchestrator, then the Worker Contract. A delegated child therefore
-already carries the contract.
+orchestrator core, that harness's transport, then the Worker Contract.
+A delegated child therefore already carries the contract. Each install
+is self-contained: a block documents only its own harness's transport
+and never another harness or its tools.
 
 Re-running the installer is safe: same version = no-op, newer version =
 in-place upgrade; foreign files are refused unless `--force`. With no

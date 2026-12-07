@@ -12,6 +12,13 @@ no worker flags, panes, or prompts to paste.
 | claude | Task tool with a `general-purpose` agent | absolute target path goes in the spec |
 | gemini | none | in-repo work only |
 
+## Isolation
+
+Each installed block is self-contained: it carries only that harness's
+transport, so a session never sees another harness's tool names. The
+core prompt (`src/orchestrator.md`) is harness-neutral; the transport
+file is appended per harness at install time.
+
 ## Workspace-root requirement
 
 Start the orchestrator at the workspace root (the folder holding sibling

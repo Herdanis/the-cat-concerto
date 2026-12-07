@@ -487,7 +487,9 @@ for H in "${SELECTED_HARNESS[@]}"; do
     R1="$(mktemp)"; R2="$(mktemp)"
     { cat "$SRCDIR/harness/opencode/agent-header.md"
       printf '\n<!-- %s -->\n\n' "$MARKER"
-      cat "$SRCDIR/src/orchestrator.md"; } > "$R1"
+      cat "$SRCDIR/src/orchestrator.md"
+      echo
+      cat "$SRCDIR/src/transports/opencode.md"; } > "$R1"
     { cat "$SRCDIR/harness/opencode/worker-header.md"
       printf '\n<!-- %s -->\n\n' "$MARKER"
       cat "$SRCDIR/src/worker.md"
@@ -514,15 +516,18 @@ for H in "${SELECTED_HARNESS[@]}"; do
     remove_block "$ROOT/.config/opencode/AGENTS.md"
   else
     case "$H" in
-      claude) BLOCK_FILE="$ROOT/.claude/CLAUDE.md" ;;
-      codex)  BLOCK_FILE="$ROOT/.codex/AGENTS.md" ;;
-      gemini) BLOCK_FILE="$ROOT/.gemini/GEMINI.md" ;;
+      claude) BLOCK_FILE="$ROOT/.claude/CLAUDE.md" ; TRANSPORT="$SRCDIR/src/transports/claude.md" ;;
+      codex)  BLOCK_FILE="$ROOT/.codex/AGENTS.md"  ; TRANSPORT="$SRCDIR/src/transports/codex.md" ;;
+      gemini) BLOCK_FILE="$ROOT/.gemini/GEMINI.md" ; TRANSPORT="$SRCDIR/src/transports/gemini.md" ;;
+      pi|omp) BLOCK_FILE="$ROOT/.$H/agent/AGENTS.md" ; TRANSPORT="$SRCDIR/src/transports/generic.md" ;;
     esac
     CONTENT="$(mktemp)"
     {
       printf '<!-- %s -->\n\n' "$MARKER"
       printf '%s\n\n' "$PRECEDENCE"
       cat "$SRCDIR/src/orchestrator.md"
+      echo
+      cat "$TRANSPORT"
       echo
       cat "$SRCDIR/src/worker.md"
     } > "$CONTENT"

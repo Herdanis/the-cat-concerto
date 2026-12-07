@@ -229,7 +229,6 @@ check "T29 orchestrator has native delegation section" grep -q '^# Native Delega
 check "T29 orchestrator has headless workers section" grep -q 'Headless Workers' "$TMP/h1/.config/opencode/agents/orchestrator.md"
 check "T29 orchestrator detects concerto_spawn" grep -q 'concerto_spawn' "$TMP/h1/.config/opencode/agents/orchestrator.md"
 check "T29 orchestrator documents brief" grep -q 'concerto_spawn(directory, spec, brief)' "$TMP/h1/.config/opencode/agents/orchestrator.md"
-check "T29 orchestrator names codex spawn_agent" grep -q 'spawn_agent' "$TMP/h1/.config/opencode/agents/orchestrator.md"
 
 # T30: no removed-transport string in any installed artifact
 check_false "T30 no legacy transport in opencode orchestrator" grep -qi "$LEGACY" "$TMP/h1/.config/opencode/agents/orchestrator.md"
@@ -240,8 +239,50 @@ check_false "T30 no legacy transport in plugin files" grep -rqi "$LEGACY" "$TMP/
 
 # T31: block contains orchestrator + contract + precedence
 check "T31 claude block has native delegation" grep -q '^# Native Delegation$' "$TMP/h5/.claude/CLAUDE.md"
-check "T31 claude block has headless section" grep -q 'Headless Workers' "$TMP/h5/.claude/CLAUDE.md"
+check "T31 claude block has Task transport" grep -q 'Task tool' "$TMP/h5/.claude/CLAUDE.md"
 check "T31 claude block has precedence line" grep -q 'delegated task spec, you are the worker' "$TMP/h5/.claude/CLAUDE.md"
+
+# T32: per-harness content isolation
+"$REPO/install.sh" --harness gemini --prefix "$TMP/h32g" >/dev/null 2>&1
+"$REPO/install.sh" --harness pi --prefix "$TMP/h32p" >/dev/null 2>&1
+"$REPO/install.sh" --harness omp --prefix "$TMP/h32o" >/dev/null 2>&1
+
+CODEX_BLOCK="$TMP/h6/.codex/AGENTS.md"
+check_false "T32 codex block no opencode" grep -qi 'opencode' "$CODEX_BLOCK"
+check_false "T32 codex block no concerto_spawn" grep -q 'concerto_spawn' "$CODEX_BLOCK"
+check_false "T32 codex block no plugin wording" grep -qi 'the-cat-concerto plugin' "$CODEX_BLOCK"
+check_false "T32 codex block no claude" grep -qi 'claude' "$CODEX_BLOCK"
+check "T32 codex block has spawn_agent" grep -q 'spawn_agent' "$CODEX_BLOCK"
+check "T32 codex block has wait_agent" grep -q 'wait_agent' "$CODEX_BLOCK"
+
+CLAUDE_BLOCK="$TMP/h5/.claude/CLAUDE.md"
+check_false "T32 claude block no opencode" grep -qi 'opencode' "$CLAUDE_BLOCK"
+check_false "T32 claude block no spawn_agent" grep -q 'spawn_agent' "$CLAUDE_BLOCK"
+check_false "T32 claude block no codex" grep -qi 'codex' "$CLAUDE_BLOCK"
+check "T32 claude block has Task transport" grep -q 'Task tool' "$CLAUDE_BLOCK"
+
+GEMINI_BLOCK="$TMP/h32g/.gemini/GEMINI.md"
+check_false "T32 gemini block no opencode" grep -qi 'opencode' "$GEMINI_BLOCK"
+check_false "T32 gemini block no spawn_agent" grep -q 'spawn_agent' "$GEMINI_BLOCK"
+check_false "T32 gemini block no Task tool" grep -q 'Task tool' "$GEMINI_BLOCK"
+check "T32 gemini block says in-repo only" grep -q 'in-repo only' "$GEMINI_BLOCK"
+
+for _h in pi omp; do
+  case "$_h" in
+    pi)  _f="$TMP/h32p/.pi/agent/AGENTS.md" ;;
+    omp) _f="$TMP/h32o/.omp/agent/AGENTS.md" ;;
+  esac
+  check_false "T32 $_h block no opencode" grep -qi 'opencode' "$_f"
+  check_false "T32 $_h block no spawn_agent" grep -q 'spawn_agent' "$_f"
+  check_false "T32 $_h block no Task tool" grep -q 'Task tool' "$_f"
+  check "T32 $_h block has generic transport" grep -q 'native subagent tool' "$_f"
+done
+
+OC_ORCH="$TMP/h1/.config/opencode/agents/orchestrator.md"
+check "T32 opencode agent has concerto_spawn" grep -q 'concerto_spawn' "$OC_ORCH"
+check "T32 opencode agent has headless section" grep -q 'Headless Workers' "$OC_ORCH"
+check_false "T32 opencode agent no spawn_agent" grep -q 'spawn_agent' "$OC_ORCH"
+check_false "T32 opencode agent no Task tool" grep -q 'Task tool' "$OC_ORCH"
 
 echo
 echo "passed=$PASS failed=$FAIL"
